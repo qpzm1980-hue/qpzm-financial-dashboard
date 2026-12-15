@@ -7,6 +7,7 @@ import pytest
 import FinanceDataReader as fdr
 import streamlit as st
 import requests
+import urllib.request
 import yfinance as yf
 from streamlit.testing.v1 import AppTest
 
@@ -205,3 +206,20 @@ def test_empty_ticker_and_non_company_fundamentals_are_explained(dashboard):
     next(widget for widget in dashboard.text_input if '티커 직접 입력' in widget.label).set_value('').run()
     assert not dashboard.exception
     assert any('티커를 입력' in info.value for info in dashboard.info)
+
+
+def test_telegram_failure_is_not_reported_as_success(dashboard, monkeypatch):
+    calls = []
+    def failed_send(*args, **kwargs):
+        calls.append(True)
+        raise OSError('검증용 전송 실패')
+    monkeypatch.setattr(urllib.request, 'urlopen', failed_send)
+    dashboard.secrets['TELEGRAM_BOT_TOKEN'] = '검증용-토큰'
+    dashboard.secrets['TELEGRAM_CHAT_ID'] = '검증용-대화방'
+    dashboard.session_state['scan_results_df'] = pd.DataFrame([{'Name': '검증 기업', 'Code': '005930', 'Close': 100, 'ChgRate': 5.0, '당일거래대금(억원)': 500.0}])
+    choose(dashboard, '탭 선택', '🔥 맞춤 조건 수급 폭발 스캐너')
+    next(button for button in dashboard.button if button.label == '📲 텔레그램 전체 전송').click().run()
+    assert len(calls) == 1
+    assert not dashboard.exception
+    assert any('전송하지 못한 메시지' in item.value for item in dashboard.error)
+    assert not dashboard.get('toast')
