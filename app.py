@@ -15,8 +15,11 @@ import requests
 import zipfile
 import io
 import xml.etree.ElementTree as ET
-from io import StringIO
 from concurrent.futures import ThreadPoolExecutor
+from dashboard_config import get_setting
+from financial_sources import fetch_naver_quarters
+from dashboard_core import (calculate_price_indicators, build_price_chart, relative_returns,
+                            financial_metrics, parse_dart_report, dart_quarters, sec_quarters)
 
 # 페이지 설정
 st.set_page_config(page_title="글로벌 종합 금융 프로 터미널", layout="wide", initial_sidebar_state="expanded")
@@ -35,8 +38,8 @@ def is_valid_normal_stock(name: str, code: str, curr_volume: float, curr_amount:
 
 # ==================== 텔레그램 발송 ====================
 def send_telegram_message(message: str) -> bool:
-    bot_token = st.secrets.get("TELEGRAM_BOT_TOKEN", None)
-    chat_id = st.secrets.get("TELEGRAM_CHAT_ID", None)
+    bot_token = get_setting("TELEGRAM_BOT_TOKEN", None)
+    chat_id = get_setting("TELEGRAM_CHAT_ID", None)
     if not bot_token or not chat_id: return False
     try:
         url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
@@ -50,7 +53,7 @@ def send_telegram_message(message: str) -> bool:
 if "category_radio" not in st.session_state: st.session_state["category_radio"] = "국내주식 (KRX)"
 if "custom_stock_name" not in st.session_state: st.session_state["custom_stock_name"] = None
 if "custom_stock_code" not in st.session_state: st.session_state["custom_stock_code"] = None
-if "tab_selector" not in st.session_state: st.session_state["tab_selector"] = "🏢 펀더멘털 & 실적-주가 복합 차트 (TrendSpider)"
+if "tab_selector" not in st.session_state: st.session_state["tab_selector"] = "📊 인터랙티브 종합 차트"
 if "scan_results_df" not in st.session_state: st.session_state["scan_results_df"] = None
 if "scan_results_date" not in st.session_state: st.session_state["scan_results_date"] = None
 if "last_scanned_params" not in st.session_state: st.session_state["last_scanned_params"] = None
@@ -67,13 +70,13 @@ def select_scanner_stock(name, code):
 # ==================== 1. 비공개 인증 ====================
 def check_password():
     if st.session_state.get("authenticated", False): return True
-    app_pwd = st.secrets.get("APP_PASSWORD", None)
+    app_pwd = get_setting("APP_PASSWORD", None)
     if not app_pwd: return True
     st.markdown("<h2 style='text-align: center;'>🔒 프라이빗 금융 대시보드</h2>", unsafe_allow_html=True)
     _, col, _ = st.columns([1, 2, 1])
     with col:
         user_input = st.text_input("접속 비밀번호", type="password")
-        if st.button("대시보드 접속", use_container_width=True):
+        if st.button("대시보드 접속", width="stretch"):
             if str(user_input).strip() == str(app_pwd).strip():
                 st.session_state["authenticated"] = True
                 st.rerun()
@@ -133,10 +136,15 @@ if input_mode == "목록에서 선택":
     selected_idx = options_list.index(default_target) if (default_target and default_target in options_list) else 0
     selected_name = st.sidebar.selectbox("🔎 종목/자산 선택", options=options_list, index=selected_idx)
     selected_code = STOCKS[selected_name]
+    if selected_code == '^TNX':
+        currency_symbol = '%'
 else:
     direct_ticker = st.sidebar.text_input("📝 티커 직접 입력 (예: 000660, 005930, TSLA, META)", value="000660").strip()
     selected_name = f"Custom: {direct_ticker}"
-    selected_code = direct_ticker
+    selected_code = direct_ticker.upper()
+    if not selected_code:
+        st.info("종목 코드 또는 티커를 입력해 주세요.")
+        st.stop()
     currency_symbol = "원" if (direct_ticker.isdigit() or "KRW" in direct_ticker) else "USD"
 
 # ⏱️ 일봉: 1년, 주봉: 3년, 월봉: 5년 기본
@@ -165,8 +173,8 @@ show_bb = st.sidebar.checkbox("볼린저 밴드 (20, 2)", value=False)
 show_rsi = st.sidebar.checkbox("RSI (14)", value=True)
 show_macd = st.sidebar.checkbox("MACD (12, 26, 9)", value=True)
 
-if "DART_API_KEY" in st.secrets:
-    st.sidebar.success("🏛️ DART & SEC EDGAR 연동 활성화")
+if get_setting("DART_API_KEY"):
+    st.sidebar.success("🏛️ DART 연결 설정됨")
 
 if st.sidebar.button("🔄 최신 시세 강제 갱신"):
     st.cache_data.clear()
@@ -178,44 +186,20 @@ days_calc = {"1달": 30, "6개월": 180, "1년": 365, "3년": 365*3, "5년": 365
 @st.cache_data(ttl=60)
 def load_and_calculate_data(code, tf, period_str):
     today = datetime.date.today()
-    if period_str == "최대(All)":
-        start_d = "1990-01-01"
-    else:
-        start_d = today - datetime.timedelta(days=days_calc.get(period_str, 365) + 400)
-        
-    try: df = fdr.DataReader(code, start_d)
-    except Exception: df = pd.DataFrame()
-    if df.empty: return df
-    if tf == "주봉": df = df.resample('W-FRI').agg({'Open':'first', 'High':'max', 'Low':'min', 'Close':'last', 'Volume':'sum'}).dropna()
-    elif tf == "월봉": 
-        try:
-            df = df.resample('ME').agg({'Open':'first', 'High':'max', 'Low':'min', 'Close':'last', 'Volume':'sum'}).dropna()
-        except Exception:
-            df = df.resample('M').agg({'Open':'first', 'High':'max', 'Low':'min', 'Close':'last', 'Volume':'sum'}).dropna()
-
-    if 'Volume' not in df.columns: df['Volume'] = 0
-    df['20선'] = df['Close'].rolling(20).mean()
-    df['50선'] = df['Close'].rolling(50).mean()
-    df['100선'] = df['Close'].rolling(100).mean()
-    df['200선'] = df['Close'].rolling(200).mean()
-    std20 = df['Close'].rolling(20).std()
-    df['BB_Upper'] = df['20선'] + (std20 * 2)
-    df['BB_Lower'] = df['20선'] - (std20 * 2)
-    delta = df['Close'].diff()
-    gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
-    loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
-    df['RSI'] = 100 - (100 / (1 + (gain / loss)))
-    exp12 = df['Close'].ewm(span=12, adjust=False).mean()
-    exp26 = df['Close'].ewm(span=26, adjust=False).mean()
-    df['MACD'] = exp12 - exp26
-    df['MACD_Signal'] = df['MACD'].ewm(span=9, adjust=False).mean()
-    df['MACD_Hist'] = df['MACD'] - df['MACD_Signal']
-
-    if period_str != "최대(All)":
-        days_disp = days_calc.get(period_str, 365)
-        disp_start = today - datetime.timedelta(days=days_disp)
-        df = df.loc[df.index >= pd.to_datetime(disp_start)]
-    return df
+    warmup = {"일봉": 400, "주봉": 1600, "월봉": 6500}[tf]
+    start = "1990-01-01" if period_str == "최대(All)" else today - datetime.timedelta(days=days_calc[period_str] + warmup)
+    try:
+        raw = fdr.DataReader(code, start)
+    except Exception:
+        raw = pd.DataFrame()
+    if raw is None or raw.empty:
+        aliases = {"USD/KRW": "KRW=X", "JPY/KRW": "JPYKRW=X", "BTC/USD": "BTC-USD", "ETH/USD": "ETH-USD", "KS11": "^KS11", "US500": "^GSPC", "IXIC": "^IXIC"}
+        ticker = aliases.get(code, code + ".KS" if str(code).isdigit() else code)
+        raw = yf.Ticker(ticker).history(start=str(start), auto_adjust=True, timeout=10)
+    data = calculate_price_indicators(raw, tf)
+    if not data.empty and period_str != "최대(All)":
+        data = data.loc[data.index >= pd.Timestamp(today - datetime.timedelta(days=days_calc[period_str]))]
+    return data
 
 # ==================== 🏛️ 국내 DART 2015~현재 전 기간 완벽 추출 엔진 ====================
 @st.cache_data(ttl=86400)
@@ -238,98 +222,34 @@ def get_dart_corp_code_map(dart_key):
     return {}
 
 def fetch_single_dart_report(args):
-    dart_key, corp_code, y, r_code, end_day, q_num = args
-    for fs_div in ["CFS", "OFS"]:
+    dart_key, corp_code, year, report_code, end_day, quarter = args
+    for fs_div in ("CFS", "OFS"):
         try:
-            url = f"https://opendart.fss.or.kr/api/fnlttSinglAcntAll.json?crtfc_key={dart_key}&corp_code={corp_code}&bsns_year={y}&reprt_code={r_code}&fs_div={fs_div}"
-            resp = requests.get(url, timeout=5).json()
-            
-            if resp.get("status") != "000" or "list" not in resp:
-                url_alt = f"https://opendart.fss.or.kr/api/fnlttSinglAcnt.json?crtfc_key={dart_key}&corp_code={corp_code}&bsns_year={y}&reprt_code={r_code}"
-                resp = requests.get(url_alt, timeout=4).json()
-
-            if resp.get("status") == "000" and "list" in resp:
-                items = resp["list"]
-                rev, op, net = np.nan, np.nan, np.nan
-                
-                for it in items:
-                    acc_nm = str(it.get("account_nm", "")).replace(" ", "").strip()
-                    val_str = str(it.get("thstrm_amount", "0")).replace(",", "")
-                    val_num = pd.to_numeric(val_str, errors='coerce')
-                    
-                    if "thstrm_q_amount" in it and pd.notna(it.get("thstrm_q_amount")):
-                        q_str = str(it.get("thstrm_q_amount", "")).replace(",", "")
-                        q_num_val = pd.to_numeric(q_str, errors='coerce')
-                        if pd.notna(q_num_val):
-                            val_num = q_num_val
-
-                    # 매출액 계정 매핑
-                    if pd.isna(rev):
-                        if any(acc_nm == k for k in ["수익(매출액)", "매출액", "영업수익", "수익", "매출", "보험수익", "이자수익"]):
-                            rev = val_num
-                        elif re.search(r'^(수익\(매출액\)|매출액|영업수익|매출|수익)$', acc_nm):
-                            rev = val_num
-
-                    # 영업이익 계정 매핑
-                    if pd.isna(op):
-                        if any(acc_nm == k for k in ["영업이익", "영업이익(손실)", "영업손익"]):
-                            op = val_num
-                        elif "영업이익" in acc_nm or "영업손익" in acc_nm:
-                            op = val_num
-
-                    # 당기순이익 계정 매핑
-                    if pd.isna(net):
-                        if any(acc_nm == k for k in ["당기순이익", "당기순이익(손실)", "분기순이익", "분기순이익(손실)", "반기순이익", "반기순이익(손실)", "연결당기순이익", "지배기업소유주지분순이익"]):
-                            net = val_num
-                        elif "당기순이익" in acc_nm or "분기순이익" in acc_nm:
-                            net = val_num
-
-                if pd.notna(rev) or pd.notna(net):
-                    dt_key = pd.to_datetime(f"{y}-{end_day}")
-                    return (dt_key, {
-                        'Revenue_Eok': rev / 100_000_000 if pd.notna(rev) else np.nan,
-                        'OperatingIncome_Eok': op / 100_000_000 if pd.notna(op) else np.nan,
-                        'NetIncome_Eok': net / 100_000_000 if pd.notna(net) else np.nan,
-                        'q_num': q_num,
-                        'year': y
-                    })
-        except Exception:
+            response = requests.get("https://opendart.fss.or.kr/api/fnlttSinglAcntAll.json", params={
+                "crtfc_key": dart_key, "corp_code": corp_code, "bsns_year": year,
+                "reprt_code": report_code, "fs_div": fs_div}, timeout=8)
+            response.raise_for_status()
+            payload = response.json()
+            if payload.get("status") != "000":
+                continue
+            record = parse_dart_report(payload.get("list", []), year, quarter, fs_div)
+            if any(pd.notna(record[key]) for key in record if key.endswith('_Eok') or key.endswith('_cumulative')):
+                return pd.Timestamp(f"{year}-{end_day}"), record
+        except (requests.RequestException, ValueError):
             continue
     return None
 
 @st.cache_data(ttl=3600)
 def load_korean_backup_financials(code):
-    res_dict = {}
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0"}
     try:
-        url = f"https://finance.naver.com/item/main.naver?code={code}"
-        r = requests.get(url, headers=headers, timeout=5)
-        if r.status_code == 200:
-            tables = pd.read_html(StringIO(r.text))
-            for t in tables:
-                if any("주요재무정보" in str(col) for col in t.columns) or any("매출액" in str(idx) for idx in t.iloc[:, 0]):
-                    df_nt = t.copy()
-                    if isinstance(df_nt.columns, pd.MultiIndex):
-                        q_cols = [c for c in df_nt.columns if "분기" in str(c[0]) and re.search(r'\d{4}\.\d{2}', str(c[1]))]
-                        df_nt.set_index(df_nt.columns[0], inplace=True)
-                        for col_tuple in q_cols:
-                            m = re.search(r'(\d{4})\.(\d{2})', str(col_tuple[1]))
-                            if m:
-                                y, mo = m.group(1), m.group(2)
-                                last_days = {'03': '31', '06': '30', '09': '30', '12': '31'}
-                                dt_key = pd.to_datetime(f"{y}-{mo}-{last_days.get(mo, '28')}")
-                                rev_val = pd.to_numeric(str(df_nt.loc[df_nt.index[0], col_tuple]).replace(',', ''), errors='coerce')
-                                op_val = pd.to_numeric(str(df_nt.loc[df_nt.index[1], col_tuple]).replace(',', ''), errors='coerce') if len(df_nt)>1 else np.nan
-                                net_val = pd.to_numeric(str(df_nt.loc[df_nt.index[2], col_tuple]).replace(',', ''), errors='coerce') if len(df_nt)>2 else np.nan
-                                if pd.notna(rev_val) or pd.notna(net_val):
-                                    res_dict[dt_key] = {'Revenue_Eok': rev_val, 'OperatingIncome_Eok': op_val, 'NetIncome_Eok': net_val}
-    except Exception: pass
-    return res_dict
+        return fetch_naver_quarters(code)
+    except (requests.RequestException, ValueError):
+        return {}
 
 @st.cache_data(ttl=86400)
-def get_sec_cik_map():
+def get_sec_cik_map(user_agent):
     try:
-        headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0'}
+        headers = {'User-Agent': user_agent}
         r = requests.get('https://www.sec.gov/files/company_tickers.json', headers=headers, timeout=5)
         if r.status_code == 200:
             data = r.json()
@@ -343,160 +263,66 @@ def get_sec_cik_map():
 
 @st.cache_data(ttl=7200)
 def load_sec_edgar_10y_financials(ticker_symbol):
-    t_clean = ticker_symbol.upper().strip()
-    cik_map = get_sec_cik_map()
-    cik = cik_map.get(t_clean)
-    
-    if cik:
-        try:
-            url = f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik.zfill(10)}.json"
-            headers = {'User-Agent': 'PersonalFinanceTerminal/2.1 (admin@globalinvest.org)'}
-            resp = requests.get(url, headers=headers, timeout=8)
-            
-            if resp.status_code == 200:
-                cf = resp.json().get('facts', {}).get('us-gaap', {})
-                q_dict = {}
-
-                rev_tags = [
-                    'RevenueFromContractWithCustomerExcludingAssessedTax',
-                    'SalesRevenueNet',
-                    'Revenues',
-                    'TotalRevenuesAndOtherIncome',
-                    'SalesRevenueGoodsNet',
-                    'AutomotiveRevenues'
-                ]
-                net_tags = [
-                    'NetIncomeLoss',
-                    'ProfitLoss',
-                    'NetIncomeLossAvailableToCommonStockholdersBasic'
-                ]
-                op_tags = ['OperatingIncomeLoss']
-
-                def parse_multi_tags(tag_list, val_key):
-                    for tag in tag_list:
-                        if tag in cf and 'USD' in cf[tag].get('units', {}):
-                            items = cf[tag]['units']['USD']
-                            for item in items:
-                                form = item.get('form', '')
-                                fp = item.get('fp', '')
-                                end_dt = item.get('end', '')
-                                val = item.get('val', np.nan)
-                                start_dt = item.get('start', '')
-                                
-                                if form in ['10-Q', '10-K'] and end_dt and pd.notna(val):
-                                    is_quarter = False
-                                    if start_dt:
-                                        try:
-                                            diff_d = (pd.to_datetime(end_dt) - pd.to_datetime(start_dt)).days
-                                            if 60 <= diff_d <= 115:
-                                                is_quarter = True
-                                        except Exception: pass
-                                    elif fp in ['Q1', 'Q2', 'Q3', 'Q4']:
-                                        is_quarter = True
-                                        
-                                    if is_quarter:
-                                        dt_idx = pd.to_datetime(end_dt)
-                                        if dt_idx not in q_dict:
-                                            q_dict[dt_idx] = {}
-                                        if val_key not in q_dict[dt_idx] or pd.isna(q_dict[dt_idx][val_key]):
-                                            q_dict[dt_idx][val_key] = val / 1_000_000_000
-
-                parse_multi_tags(rev_tags, 'Revenue_Eok')
-                parse_multi_tags(net_tags, 'NetIncome_Eok')
-                parse_multi_tags(op_tags, 'OperatingIncome_Eok')
-                
-                if q_dict:
-                    df_sec = pd.DataFrame.from_dict(q_dict, orient='index').sort_index()
-                    if 'Revenue_Eok' in df_sec.columns:
-                        df_sec['Rev_YoY'] = df_sec['Revenue_Eok'].pct_change(4) * 100
-                        df_sec['Rev_YoY'] = df_sec['Rev_YoY'].fillna(df_sec['Revenue_Eok'].pct_change(1) * 100)
-                    if 'NetIncome_Eok' in df_sec.columns:
-                        df_sec['Net_YoY'] = df_sec['NetIncome_Eok'].pct_change(4) * 100
-                        df_sec['Net_YoY'] = df_sec['NetIncome_Eok'].fillna(df_sec['NetIncome_Eok'].pct_change(1) * 100)
-                    if 'Revenue_Eok' in df_sec.columns and 'NetIncome_Eok' in df_sec.columns:
-                        df_sec['Net_Margin'] = (df_sec['NetIncome_Eok'] / df_sec['Revenue_Eok']) * 100
-                    return df_sec.dropna(how='all')
-        except Exception: pass
-
+    user_agent = str(get_setting("SEC_USER_AGENT", "")).strip()
+    if user_agent:
+        cik = get_sec_cik_map(user_agent).get(ticker_symbol.upper().strip())
+        if cik:
+            try:
+                response = requests.get(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik.zfill(10)}.json", headers={"User-Agent": user_agent}, timeout=10)
+                response.raise_for_status()
+                result = sec_quarters(response.json().get('facts', {}).get('us-gaap', {}))
+                if not result.empty:
+                    result.attrs['source'] = 'SEC EDGAR'
+                    return result
+            except (requests.RequestException, ValueError):
+                pass
     try:
-        q_fin = yf.Ticker(ticker_symbol).quarterly_financials
-        if q_fin is not None and not q_fin.empty:
-            q_df = q_fin.T.sort_index()
-            q_df.index = pd.to_datetime(q_df.index)
-            res = pd.DataFrame(index=q_df.index)
-            for c in ['Total Revenue', 'Operating Revenue', 'Revenue']:
-                if c in q_df.columns: res['Revenue_Eok'] = q_df[c] / 1_000_000_000; break
-            for c in ['Net Income', 'Net Income Common Stockholders']:
-                if c in q_df.columns: res['NetIncome_Eok'] = q_df[c] / 1_000_000_000; break
-            for c in ['Operating Income', 'Operating Revenue']:
-                if c in q_df.columns: res['OperatingIncome_Eok'] = q_df[c] / 1_000_000_000; break
-            if 'Revenue_Eok' in res.columns: res['Rev_YoY'] = res['Revenue_Eok'].pct_change(4) * 100
-            if 'NetIncome_Eok' in res.columns: res['Net_YoY'] = res['NetIncome_Eok'].pct_change(4) * 100
-            if 'Revenue_Eok' in res.columns and 'NetIncome_Eok' in res.columns:
-                res['Net_Margin'] = (res['NetIncome_Eok'] / res['Revenue_Eok']) * 100
-            return res.dropna(how='all')
-    except Exception: pass
+        raw = yf.Ticker(ticker_symbol).quarterly_financials
+        if raw is not None and not raw.empty:
+            quarters = raw.T.sort_index()
+            quarters.index = pd.to_datetime(quarters.index)
+            result = pd.DataFrame(index=quarters.index)
+            mapping = {'Revenue_Eok': ['Total Revenue', 'Operating Revenue', 'Revenue'],
+                       'NetIncome_Eok': ['Net Income', 'Net Income Common Stockholders'],
+                       'OperatingIncome_Eok': ['Operating Income']}
+            for column, names in mapping.items():
+                for name in names:
+                    if name in quarters:
+                        result[column] = quarters[name] / 1_000_000_000
+                        break
+            result = financial_metrics(result.dropna(how='all'))
+            result.attrs['source'] = 'Yahoo Finance (분기 실적)'
+            return result
+    except Exception:
+        pass
     return pd.DataFrame()
 
 @st.cache_data(ttl=7200)
 def load_global_full_history_financials(code):
-    is_korean = str(code).isdigit() and len(str(code)) == 6
-    if is_korean:
-        dart_key = st.secrets.get("DART_API_KEY", "").strip()
-        res_dict = {}
-        if dart_key:
-            corp_map = get_dart_corp_code_map(dart_key)
-            corp_code = corp_map.get(str(code).zfill(6))
-            if corp_code:
-                curr_year = datetime.date.today().year
-                years = list(range(2015, curr_year + 1))
-                reports = [("11013", "03-31", 1), ("11012", "06-30", 2), ("11014", "09-30", 3), ("11011", "12-31", 4)]
-                task_list = [(dart_key, corp_code, y, r_code, end_day, q_num) for y in years for r_code, end_day, q_num in reports]
-                
-                with ThreadPoolExecutor(max_workers=6) as executor:
-                    results = executor.map(fetch_single_dart_report, task_list)
-                for res in results:
-                    if res is not None: res_dict[res[0]] = res[1]
-
-        # 백업망 보완
-        if not res_dict or len(res_dict) < 3:
-            backup_data = load_korean_backup_financials(code)
-            for k, v in backup_data.items():
-                if k not in res_dict:
-                    res_dict[k] = v
-
-        if res_dict:
-            raw_df = pd.DataFrame.from_dict(res_dict, orient='index').sort_index()
-            pure_dict = {}
-            for y_val in raw_df['year'].unique() if 'year' in raw_df.columns else []:
-                y_df = raw_df[raw_df['year'] == y_val].sort_values(by='q_num')
-                q1_row, q2_row, q3_row, q4_row = y_df[y_df['q_num']==1], y_df[y_df['q_num']==2], y_df[y_df['q_num']==3], y_df[y_df['q_num']==4]
-                if not q1_row.empty: pure_dict[q1_row.index[0]] = {'Revenue_Eok': q1_row['Revenue_Eok'].iloc[0], 'OperatingIncome_Eok': q1_row['OperatingIncome_Eok'].iloc[0], 'NetIncome_Eok': q1_row['NetIncome_Eok'].iloc[0]}
-                if not q2_row.empty:
-                    q1_r = q1_row['Revenue_Eok'].iloc[0] if not q1_row.empty else 0
-                    pure_dict[q2_row.index[0]] = {'Revenue_Eok': max(0.0, q2_row['Revenue_Eok'].iloc[0]-q1_r) if (pd.notna(q2_row['Revenue_Eok'].iloc[0]) and q2_row['Revenue_Eok'].iloc[0]>q1_r) else q2_row['Revenue_Eok'].iloc[0], 'OperatingIncome_Eok': q2_row['OperatingIncome_Eok'].iloc[0]-(q1_row['OperatingIncome_Eok'].iloc[0] if not q1_row.empty else 0), 'NetIncome_Eok': q2_row['NetIncome_Eok'].iloc[0]-(q1_row['NetIncome_Eok'].iloc[0] if not q1_row.empty else 0)}
-                if not q3_row.empty:
-                    q2_cum_r = q2_row['Revenue_Eok'].iloc[0] if not q2_row.empty else 0
-                    pure_dict[q3_row.index[0]] = {'Revenue_Eok': max(0.0, q3_row['Revenue_Eok'].iloc[0]-q2_cum_r) if (pd.notna(q3_row['Revenue_Eok'].iloc[0]) and q3_row['Revenue_Eok'].iloc[0]>q2_cum_r) else q3_row['Revenue_Eok'].iloc[0], 'OperatingIncome_Eok': q3_row['OperatingIncome_Eok'].iloc[0]-(q2_row['OperatingIncome_Eok'].iloc[0] if not q2_row.empty else 0), 'NetIncome_Eok': q3_row['NetIncome_Eok'].iloc[0]-(q2_row['NetIncome_Eok'].iloc[0] if not q2_row.empty else 0)}
-                if not q4_row.empty:
-                    q3_cum_r = q3_row['Revenue_Eok'].iloc[0] if not q3_row.empty else (q2_row['Revenue_Eok'].iloc[0] if not q2_row.empty else 0)
-                    pure_r = q4_row['Revenue_Eok'].iloc[0] - q3_cum_r if (pd.notna(q4_row['Revenue_Eok'].iloc[0]) and q4_row['Revenue_Eok'].iloc[0] > q3_cum_r and q3_cum_r > 0) else q4_row['Revenue_Eok'].iloc[0] / 4
-                    pure_dict[q4_row.index[0]] = {'Revenue_Eok': max(0.0, pure_r), 'OperatingIncome_Eok': q4_row['OperatingIncome_Eok'].iloc[0]-(q3_row['OperatingIncome_Eok'].iloc[0] if not q3_row.empty else 0), 'NetIncome_Eok': q4_row['NetIncome_Eok'].iloc[0]-(q3_row['NetIncome_Eok'].iloc[0] if not q3_row.empty else 0)}
-
-            final_df = pd.DataFrame.from_dict(pure_dict if pure_dict else res_dict, orient='index').sort_index()
-            if 'Revenue_Eok' in final_df.columns:
-                final_df['Rev_YoY'] = final_df['Revenue_Eok'].pct_change(4) * 100
-                final_df['Rev_YoY'] = final_df['Rev_YoY'].fillna(final_df['Revenue_Eok'].pct_change(1) * 100)
-            if 'NetIncome_Eok' in final_df.columns:
-                final_df['Net_YoY'] = final_df['NetIncome_Eok'].pct_change(4) * 100
-                final_df['Net_YoY'] = final_df['NetIncome_Eok'].fillna(final_df['NetIncome_Eok'].pct_change(1) * 100)
-            if 'Revenue_Eok' in final_df.columns and 'NetIncome_Eok' in final_df.columns:
-                final_df['Net_Margin'] = (final_df['NetIncome_Eok'] / final_df['Revenue_Eok']) * 100
-            return final_df.dropna(how='all')
-    else:
+    if not (str(code).isdigit() and len(str(code)) == 6):
         return load_sec_edgar_10y_financials(code)
-
-    return pd.DataFrame()
+    dart_key = str(get_setting("DART_API_KEY", "")).strip()
+    reports = {}
+    if dart_key:
+        corp_code = get_dart_corp_code_map(dart_key).get(str(code))
+        if corp_code:
+            today = datetime.date.today()
+            tasks = [(dart_key, corp_code, year, report, end_day, quarter)
+                     for year in range(2015, today.year + 1)
+                     for report, end_day, quarter in [("11013", "03-31", 1), ("11012", "06-30", 2), ("11014", "09-30", 3), ("11011", "12-31", 4)]
+                     if datetime.date.fromisoformat(f"{year}-{end_day}") <= today]
+            with ThreadPoolExecutor(max_workers=4) as executor:
+                for item in executor.map(fetch_single_dart_report, tasks):
+                    if item is not None:
+                        reports[item[0]] = item[1]
+    result = dart_quarters(reports)
+    if not result.empty:
+        result.attrs['source'] = '금융감독원 Open DART'
+        return result
+    backup = load_korean_backup_financials(code)
+    result = financial_metrics(pd.DataFrame.from_dict(backup, orient='index'))
+    result.attrs['source'] = '네이버 금융 (발표된 분기 실적)'
+    return result
 
 # ==================== ⚡ 사용자 맞춤 조건 수급 돌파 스캐너 (코넥스 제외) ====================
 @st.cache_data(ttl=300)
@@ -537,7 +363,7 @@ def scan_custom_volume_surge(lookback_days, threshold_won, min_chg_rate=0.0):
 
             try:
                 hist = fdr.DataReader(code, start_date)
-                if hist is not None and len(hist) >= min(10, lookback_days) and hist['Volume'].iloc[-1] > 0:
+                if hist is not None and len(hist) >= lookback_days + 1 and hist['Volume'].iloc[-1] > 0:
                     amounts = hist['Amount'] if 'Amount' in hist.columns and hist['Amount'].iloc[-1] > 0 else hist['Close'] * hist['Volume']
                     actual_lookback = min(lookback_days, len(amounts) - 1)
                     prev_period_amounts = amounts.iloc[-(actual_lookback + 1):-1]
@@ -563,7 +389,8 @@ def scan_custom_volume_surge(lookback_days, threshold_won, min_chg_rate=0.0):
 
         if not results: return pd.DataFrame(), scan_date
         return pd.DataFrame(results).sort_values(by='당일거래대금(억원)', ascending=False), scan_date
-    except Exception: return pd.DataFrame(), str(datetime.date.today())
+    except Exception as error:
+        raise RuntimeError('종목 스캔 데이터를 가져오지 못했습니다. 잠시 후 다시 시도해 주세요.') from error
 
 # ==================== 🧊 장기 초소외주 스캐너 (코넥스 제외, KOSPI/KOSDAQ 전용) ====================
 @st.cache_data(ttl=600)
@@ -584,6 +411,8 @@ def scan_dormant_stocks(lookback_days, max_cap_won, min_marcap_eok, max_marcap_e
             df_krx['Estimated_Amount'] = df_krx['Volume'] * df_krx['Close']
             amt_col = 'Estimated_Amount'
 
+        if amt_col is None:
+            raise ValueError('거래대금 열이 없습니다.')
         vol_col = 'Volume' if 'Volume' in df_krx.columns else None
         min_marcap_won = min_marcap_eok * 100_000_000
         max_marcap_won = max_marcap_eok * 100_000_000
@@ -606,7 +435,7 @@ def scan_dormant_stocks(lookback_days, max_cap_won, min_marcap_eok, max_marcap_e
 
             try:
                 hist = fdr.DataReader(code, start_date)
-                if hist is not None and len(hist) >= min(60, int(lookback_days * 0.5)) and hist['Volume'].iloc[-1] > 0:
+                if hist is not None and len(hist) >= lookback_days and hist['Volume'].iloc[-1] > 0:
                     amounts = hist['Amount'] if 'Amount' in hist.columns and hist['Amount'].iloc[-1] > 0 else hist['Close'] * hist['Volume']
                     actual_lookback = min(lookback_days, len(amounts))
                     period_amounts = amounts.iloc[-actual_lookback:]
@@ -630,7 +459,8 @@ def scan_dormant_stocks(lookback_days, max_cap_won, min_marcap_eok, max_marcap_e
 
         if not results: return pd.DataFrame(), scan_date
         return pd.DataFrame(results).sort_values(by=f'{lookback_days}일평균거래대금(억원)', ascending=True), scan_date
-    except Exception: return pd.DataFrame(), str(datetime.date.today())
+    except Exception as error:
+        raise RuntimeError('종목 스캔 데이터를 가져오지 못했습니다. 잠시 후 다시 시도해 주세요.') from error
 
 # ==================== 본문 렌더링 ====================
 try:
@@ -644,8 +474,9 @@ try:
         price_chg = latest_close - prev_close
         price_chg_pct = (price_chg / prev_close) * 100 if prev_close != 0 else 0
 
-        formatted_close = f"{latest_close:,.2f}" if currency_symbol == "USD" else f"{int(latest_close):,}"
-        delta_str = f"{price_chg:+,.2f} ({price_chg_pct:+.2f}%)" if currency_symbol == "USD" else f"{int(price_chg):+,} ({price_chg_pct:+.2f}%)"
+        integer_price = str(selected_code).isdigit() and len(str(selected_code)) == 6
+        formatted_close = f"{latest_close:,.0f}" if integer_price else f"{latest_close:,.2f}"
+        delta_str = (f"{price_chg:+,.0f}" if integer_price else f"{price_chg:+,.2f}") + f" ({price_chg_pct:+.2f}%)"
 
         st.markdown("### 📌 시장 핵심 요약")
         m1, m2, m3, m4 = st.columns(4)
@@ -657,7 +488,8 @@ try:
         cummax = display_df['Close'].cummax()
         mdd = ((display_df['Close'] - cummax) / cummax).min() * 100
 
-        m3.metric("기간 최고 / 최저", f"{int(high_val):,} / {int(low_val):,}" if currency_symbol=="원" else f"{high_val:,.2f} / {low_val:,.2f}", f"고점대비 {drop_from_high:+.1f}%")
+        m3.metric("기간 최고 · 고점 대비", f"{high_val:,.0f}" if integer_price else f"{high_val:,.2f}", f"{drop_from_high:+.1f}%")
+        m3.caption("기간 최저: " + (f"{low_val:,.0f}" if integer_price else f"{low_val:,.2f}") + " " + currency_symbol)
         m4.metric("기간 내 MDD (최대 낙폭)", f"{mdd:.2f}%", delta_color="inverse")
 
         st.markdown("---")
@@ -665,37 +497,32 @@ try:
             "📊 인터랙티브 종합 차트", 
             "📈 벤치마크 상대 수익률(%) 비교", 
             "🔥 맞춤 조건 수급 폭발 스캐너",
-            "🧊 장기 초소외주 (1년 거래대금 100억 미만) 탐색기",
+            "🧊 장기 초소외주 탐색기",
             "🏢 펀더멘털 & 실적-주가 복합 차트 (TrendSpider)"
         ]
         active_tab = st.radio("탭 선택", tab_titles, horizontal=True, label_visibility="collapsed", key="tab_selector")
 
         if active_tab == "📊 인터랙티브 종합 차트":
-            x_data = display_df.index
-            fig = make_subplots(rows=3, cols=1, shared_xaxes=True, vertical_spacing=0.03, row_heights=[0.6, 0.2, 0.2], subplot_titles=["가격 및 이평선", "거래량", "MACD"])
-            fig.add_trace(go.Candlestick(x=x_data, open=display_df['Open'], high=display_df['High'], low=display_df['Low'], close=display_df['Close'], name='시세', increasing_line_color='#26A69A', decreasing_line_color='#EF5350'), row=1, col=1)
-            if show_ma:
-                for ma_name, color in {'20선': '#FF9800', '50선': '#AB47BC', '100선': '#29B6F6', '200선': '#B0BEC5'}.items():
-                    if ma_name in display_df.columns: fig.add_trace(go.Scatter(x=x_data, y=display_df[ma_name], mode='lines', name=ma_name, line=dict(color=color, width=1.2)), row=1, col=1)
-            vol_colors = ['#26A69A' if r['Close'] >= r['Open'] else '#EF5350' for _, r in display_df.iterrows()]
-            fig.add_trace(go.Bar(x=x_data, y=display_df['Volume'], name='거래량', marker_color=vol_colors), row=2, col=1)
-            fig.add_trace(go.Scatter(x=x_data, y=display_df['MACD'], mode='lines', name='MACD', line=dict(color='#29B6F6', width=1.3)), row=3, col=1)
-            fig.add_trace(go.Scatter(x=x_data, y=display_df['MACD_Signal'], mode='lines', name='Signal', line=dict(color='#FF7043', width=1.3)), row=3, col=1)
-            fig.update_layout(height=720, template="plotly_dark", paper_bgcolor="#0E1117", plot_bgcolor="#0E1117", xaxis_rangeslider_visible=False, margin=dict(l=10, r=10, t=30, b=10), hovermode='x unified')
-            st.plotly_chart(fig, use_container_width=True)
+            fig = build_price_chart(display_df, show_ma, show_bb, show_rsi, show_macd)
+            st.plotly_chart(fig, width="stretch")
 
         elif active_tab == "📈 벤치마크 상대 수익률(%) 비교":
-            comp_targets = {"S&P 500 지수": "US500", "나스닥 100 지수": "IXIC", "KOSPI 지수": "KS11", "Gold": "GC=F", "비트코인": "BTC/USD"}
+            comp_targets = {"S&P 500 지수": "US500", "나스닥 종합지수": "IXIC", "KOSPI 지수": "KS11", "Gold": "GC=F", "비트코인": "BTC/USD"}
             sel_comp = st.selectbox("비교 대상 선택", list(comp_targets.keys()))
-            comp_df = fdr.DataReader(comp_targets[sel_comp], display_df.index[0])
+            comp_df = load_and_calculate_data(comp_targets[sel_comp], timeframe, selected_period)
             if not comp_df.empty:
-                b_main = display_df['Close'] / display_df['Close'].iloc[0] * 100 - 100
-                b_comp = comp_df['Close'] / comp_df['Close'].iloc[0] * 100 - 100
+                comparison = relative_returns(display_df['Close'], comp_df['Close'])
+                if comparison.empty:
+                    st.info('비교할 공통 거래일이 없습니다.')
+                    st.stop()
+                b_main, b_comp = comparison['기준 종목'], comparison['비교 대상']
                 c_fig = go.Figure()
                 c_fig.add_trace(go.Scatter(x=b_main.index, y=b_main, mode='lines', name=f"기준 종목", line=dict(color='#29B6F6', width=2)))
                 c_fig.add_trace(go.Scatter(x=b_comp.index, y=b_comp, mode='lines', name=sel_comp, line=dict(color='#FFB74D', width=2, dash='dot')))
                 c_fig.update_layout(height=480, template="plotly_dark", paper_bgcolor="#0E1117", plot_bgcolor="#0E1117", yaxis_title="수익률(%)", hovermode='x unified')
-                st.plotly_chart(c_fig, use_container_width=True)
+                st.plotly_chart(c_fig, width="stretch")
+            else:
+                st.warning('비교 대상 시세를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요.')
 
         elif active_tab == "🔥 맞춤 조건 수급 폭발 스캐너":
             st.markdown("### 🔥 맞춤 조건 수급 폭발 주도주 실시간 스캐너")
@@ -704,7 +531,7 @@ try:
             i_threshold = c2.number_input("💰 돌파 거래대금 (억원)", 10, 10000, 500, 50)
             i_min_chg = c3.selectbox("📈 최소 당일 상승률", [0.0, 3.0, 5.0, 7.0, 10.0, 15.0], 0, format_func=lambda x: "전체" if x == 0.0 else f"+{x:.0f}% 이상")
             c4.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
-            if c4.button("🔍 조건 검색 실행", type="primary", use_container_width=True):
+            if c4.button("🔍 조건 검색 실행", type="primary", width="stretch"):
                 with st.spinner("KRX (KOSPI/KOSDAQ) 전 종목 스캔 중..."):
                     st.session_state["scan_results_df"], st.session_state["scan_results_date"] = scan_custom_volume_surge(i_lookback, i_threshold * 100_000_000, i_min_chg)
                     st.session_state["last_scanned_params"] = {"lookback": i_lookback, "threshold": i_threshold}
@@ -714,24 +541,36 @@ try:
                 if not s_df.empty:
                     st.success(f"포착 종목 **{len(s_df)}개**")
                     if st.button("📲 텔레그램 전체 전송"):
+                        sent = True
                         for idx_s in range(0, len(s_df), 20):
                             chunk = s_df.iloc[idx_s:idx_s+20]
                             lines = [f"🚨 *[수급 폭발 종목]* ({idx_s+1}~{min(idx_s+20, len(s_df))})"]
                             for _, r in chunk.iterrows(): lines.append(f"• *{r['Name']}* (`{r['Code']}`): {r['Close']:,.0f}원 ({r['ChgRate']:+.2f}%) | {r['당일거래대금(억원)']}억")
-                            send_telegram_message("\n".join(lines)); time.sleep(0.3)
-                        st.toast("텔레그램 전송 완료!", icon="🚀")
-                    st.dataframe(s_df.style.format({'Close': '{:,.0f}원', 'ChgRate': '{:+.2f}%', '당일거래대금(억원)': '{:,.1f} 억'}), use_container_width=True)
+                            sent = send_telegram_message("\n".join(lines)) and sent
+                            time.sleep(0.3)
+                        if sent:
+                            st.toast("텔레그램 전송 완료!", icon="🚀")
+                        else:
+                            st.error("전송하지 못한 메시지가 있습니다. 텔레그램 연결 설정과 네트워크를 확인해 주세요.")
+                    st.caption(f'스캔 기준일: {s_date}. 거래대금 미제공 시 종가 × 거래량으로 추정합니다.')
+                    st.dataframe(s_df.style.format({'Close': '{:,.0f}원', 'ChgRate': '{:+.2f}%', '당일거래대금(억원)': '{:,.1f} 억'}), width="stretch")
+                else:
+                    st.info('선택 조건에 맞는 종목이 없습니다.')
 
-        elif active_tab == "🧊 장기 초소외주 (1년 거래대금 100억 미만) 탐색기":
-            st.markdown("### 🧊 장기 초소외주 / 품절주 전수 탐색기 (KOSPI/KOSDAQ)")
+        elif active_tab == "🧊 장기 초소외주 탐색기":
+            st.markdown("### 🧊 장기 초소외주 탐색기 (KOSPI/KOSDAQ)")
+            st.caption('시가총액 조건에 맞는 상위 150개 종목을 검사합니다. 선택한 거래일수의 전체 이력이 있는 종목만 포함하며 거래대금이 없으면 종가 × 거래량으로 추정합니다.')
             d1, d2, d3, d4, d5 = st.columns([1.1, 1.1, 1.0, 1.0, 1.0])
-            dl = d1.number_input("📅 추적 기간 (일수)", 30, 500, 365, 30)
+            dl = d1.number_input("📅 추적 기간 (거래일수)", 30, 500, 365, 30)
             dm = d2.number_input("🚫 최대 거래대금 상한선 (억원)", 1, 500, 100, 10)
             dmin = d3.number_input("💵 최소 시총 (억원)", 50, 5000, 300, 50)
             dmax = d4.number_input("💎 최대 시총 (억원)", 100, 50000, 3000, 500)
             d5.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
-            if d5.button("🧊 소외주 전수 스캔", type="primary", use_container_width=True):
-                with st.spinner("KOSPI / KOSDAQ 초소외주 분석 중..."):
+            if d5.button("🧊 소외주 스캔", type="primary", width="stretch"):
+                if dmin > dmax:
+                    st.error('최소 시가총액은 최대 시가총액 이하로 입력해 주세요.')
+                    st.stop()
+                with st.spinner('KOSPI / KOSDAQ 초소외주 분석 중...'):
                     st.session_state["dormant_scan_results"], st.session_state["dormant_scan_date"] = scan_dormant_stocks(dl, dm * 100_000_000, dmin, dmax)
                     st.session_state["dormant_params"] = {"lookback": dl, "max_amt": dm}
 
@@ -740,25 +579,41 @@ try:
                 if not dd_df.empty:
                     st.success(f"발굴 종목 **{len(dd_df)}개**")
                     if st.button("📲 소외주 전체 텔레그램 전송"):
+                        sent = True
                         for idx_d in range(0, len(dd_df), 20):
                             chunk = dd_df.iloc[idx_d:idx_d+20]
                             lines = [f"🧊 *[초소외주 목록]* ({idx_d+1}~{min(idx_d+20, len(dd_df))})"]
                             for _, r in chunk.iterrows(): lines.append(f"• *{r['Name']}* (`{r['Code']}`): {r['Close']:,.0f}원 | 일평균: {r.get(f'{dl}일평균거래대금(억원)', 0)}억")
-                            send_telegram_message("\n".join(lines)); time.sleep(0.3)
-                        st.toast("텔레그램 전송 완료!", icon="🚀")
-                    st.dataframe(dd_df, use_container_width=True)
+                            sent = send_telegram_message("\n".join(lines)) and sent
+                            time.sleep(0.3)
+                        if sent:
+                            st.toast("텔레그램 전송 완료!", icon="🚀")
+                        else:
+                            st.error("전송하지 못한 메시지가 있습니다. 텔레그램 연결 설정과 네트워크를 확인해 주세요.")
+                    st.dataframe(dd_df, width="stretch")
+                else:
+                    st.info('선택 조건에 맞는 종목이 없습니다.')
 
         else:
             # ==================== 🏢 5번째 탭: TrendSpider 펀더멘털 복합 차트 (조회 기간 100% 동기화) ====================
             is_korean = str(selected_code).isdigit() and len(str(selected_code)) == 6
-            source_lbl = "금융감독원 Open DART 전자공시" if is_korean else "미국 증권거래위원회 SEC EDGAR 공식 XBRL"
+            if input_mode == "목록에서 선택" and category not in ("국내주식 (KRX)", "해외주식 (US Custom)"):
+                st.info("분기 실적은 기업 주식에서 제공됩니다. 종합 차트에서 선택한 자산의 시세를 확인하세요.")
+                st.stop()
+            source_lbl = "분기 실적 제공처"
             unit_label = "억원" if is_korean else "Billion USD"
 
             st.markdown(f"### 🏢 {selected_name} - 펀더멘털 & 분기 실적(KPI) 오버레이 차트")
-            st.caption(f"사이드바 주기: **`{timeframe}`** | 선택 기간: **`{selected_period}`** | 출처: **`{source_lbl}`** (2015~현재 전 기간 연동)")
+            st.caption(f"차트 주기: {timeframe} | 선택 기간: {selected_period} | 제공처에 따라 조회 가능한 실적 기간이 다릅니다.")
 
             with st.spinner(f"{source_lbl}에서 분기 실적 수집 및 기간 동기화 중..."):
                 raw_fin_df = load_global_full_history_financials(selected_code)
+            source_lbl = raw_fin_df.attrs.get('source', '분기 실적 제공처')
+            st.caption('실적은 분기 종료일 기준이며 실제 공시일과 다릅니다. 해당 시점에 알려진 정보만을 보여주는 차트는 아닙니다.')
+            if is_korean and not get_setting('DART_API_KEY'):
+                st.info('DART 연결 설정이 없어 네이버 금융의 발표된 분기 실적을 조회합니다.')
+            elif not is_korean and not get_setting('SEC_USER_AGENT'):
+                st.info('SEC 연결 설정이 없어 Yahoo Finance의 분기 실적을 조회합니다.')
 
             if raw_fin_df.empty:
                 st.warning(f"'{selected_name}'의 분기 실적 데이터를 가져올 수 없습니다. 종목 티커를 확인하세요.")
@@ -767,9 +622,10 @@ try:
                 c_min, c_max = synced_price_df.index.min(), synced_price_df.index.max()
 
                 # 🎯 조회 기간 범위 내로 실적 데이터 완벽 필터링
-                q_fin_df = raw_fin_df.loc[(raw_fin_df.index >= (c_min - datetime.timedelta(days=45))) & (raw_fin_df.index <= (c_max + datetime.timedelta(days=90)))].copy()
+                q_fin_df = raw_fin_df.loc[(raw_fin_df.index >= (c_min - datetime.timedelta(days=120))) & (raw_fin_df.index <= c_max)].copy()
                 if q_fin_df.empty:
-                    q_fin_df = raw_fin_df.copy()
+                    st.info('선택한 기간에 표시할 분기 실적이 없습니다. 조회 기간을 늘려 주세요.')
+                    st.stop()
 
                 st.markdown(f"#### 📈 주가 & 분기 실적 스텝 오버레이 (현재 기간: `{selected_period}` | 출처: `{source_lbl}`)")
                 fig_ts = make_subplots(specs=[[{"secondary_y": True}]])
@@ -820,7 +676,7 @@ try:
                 fig_ts.update_layout(height=580, template="plotly_dark", paper_bgcolor="#0E1117", plot_bgcolor="#0E1117", hovermode='x unified', margin=dict(l=10, r=10, t=30, b=10), legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1))
                 fig_ts.update_yaxes(title_text=f"주가 ({currency_symbol})", secondary_y=False, showgrid=True, gridcolor="#2A2E39")
                 fig_ts.update_yaxes(title_text=f"실적 ({unit_label})", secondary_y=True, showgrid=False)
-                st.plotly_chart(fig_ts, use_container_width=True)
+                st.plotly_chart(fig_ts, width="stretch")
 
                 st.markdown("---")
                 
@@ -835,7 +691,7 @@ try:
                     if 'OperatingIncome_Eok' in q_fin_df.columns: fig_k1.add_trace(go.Bar(x=q_labels, y=q_fin_df['OperatingIncome_Eok'], name=f'영업이익', marker_color='#26A69A'))
                     if 'NetIncome_Eok' in q_fin_df.columns: fig_k1.add_trace(go.Bar(x=q_labels, y=q_fin_df['NetIncome_Eok'], name=f'순이익', marker_color='#FFB74D'))
                     fig_k1.update_layout(title=f"선택 기간({selected_period}) 분기별 매출/영업이익/순이익 ({unit_label})", height=360, barmode='group', template="plotly_dark", paper_bgcolor="#0E1117", plot_bgcolor="#0E1117", margin=dict(l=10, r=10, t=40, b=10))
-                    st.plotly_chart(fig_k1, use_container_width=True)
+                    st.plotly_chart(fig_k1, width="stretch")
 
                 with kpi2:
                     fig_k2 = make_subplots(specs=[[{"secondary_y": True}]])
@@ -844,7 +700,7 @@ try:
                         yoy_cols = ['#26A69A' if v >= 0 else '#EF5350' for v in q_fin_df['Rev_YoY'].fillna(0)]
                         fig_k2.add_trace(go.Bar(x=q_labels, y=q_fin_df['Rev_YoY'], name='매출 YoY 성장률(%)', marker_color=yoy_cols, opacity=0.4), secondary_y=True)
                     fig_k2.update_layout(title=f"선택 기간({selected_period}) 순이익률(%) 및 매출 YoY 성장률(%)", height=360, template="plotly_dark", paper_bgcolor="#0E1117", plot_bgcolor="#0E1117", margin=dict(l=10, r=10, t=40, b=10))
-                    st.plotly_chart(fig_k2, use_container_width=True)
+                    st.plotly_chart(fig_k2, width="stretch")
 
                 with st.expander(f"📋 선택 기간({selected_period}) 분기 실적 원본 데이터 확인"):
                     disp_t = q_fin_df.copy()
@@ -854,7 +710,7 @@ try:
                             disp_t[c_name] = disp_t[c_name].apply(lambda x: f"{x:,.2f}" if pd.notna(x) else "-")
                         elif c_name in ['Net_Margin', 'Rev_YoY', 'Net_YoY']:
                             disp_t[c_name] = disp_t[c_name].apply(lambda x: f"{x:+.1f}%" if pd.notna(x) else "-")
-                    st.dataframe(disp_t, use_container_width=True)
+                    st.dataframe(disp_t, width="stretch")
 
 except Exception as e:
     st.error(f"오류가 발생했습니다: {e}")
